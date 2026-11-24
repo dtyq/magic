@@ -47,9 +47,10 @@ return [
             ],
         ],
         [
+            // 不开放 serialize、unserialize：用户代码与表达式在服务进程内执行，反序列化可实例化任意类并触发魔术方法。
             'group' => '序列化',
             'functions' => [
-                'json_encode', 'json_decode', 'serialize', 'unserialize',
+                'json_encode', 'json_decode',
             ],
         ],
         [
