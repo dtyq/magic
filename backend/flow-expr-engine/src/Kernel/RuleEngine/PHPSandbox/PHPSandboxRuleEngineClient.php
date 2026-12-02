@@ -31,6 +31,8 @@ use Throwable;
 
 class PHPSandboxRuleEngineClient implements RuleEngineClientInterface
 {
+    private ?ExpressionCodeValidator $expressionCodeValidator = null;
+
     public function __construct()
     {
         $this->register();
@@ -136,6 +138,7 @@ class PHPSandboxRuleEngineClient implements RuleEngineClientInterface
 
     public function execute(string $code, array $data): mixed
     {
+        $this->getExpressionCodeValidator()->validateData($data);
         $data = [
             'data' => $data,
         ];
@@ -335,8 +338,15 @@ class PHPSandboxRuleEngineClient implements RuleEngineClientInterface
         array_walk($ruleInputs, function (&$ruleInput) {
             if (is_string($ruleInput)) {
                 $ruleInput = str_replace('​', '', $ruleInput);
+                $this->getExpressionCodeValidator()->validate($ruleInput);
             }
         });
+    }
+
+    /** 延迟创建表达式校验器，检查和执行共用同一边界。 */
+    private function getExpressionCodeValidator(): ExpressionCodeValidator
+    {
+        return $this->expressionCodeValidator ??= new ExpressionCodeValidator();
     }
 
     private function formatField(string $field): string
