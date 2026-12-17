@@ -31,7 +31,8 @@ use PHPUnit\Framework\TestCase;
 use Throwable;
 
 /**
- * 沙箱不开放序列化函数的回归测试：使用仓库实际配置注册函数，不启动应用、不访问数据库.
+ * 沙箱函数安全回归测试：不开放序列化函数，代码节点拒绝数组回调与动态调用。
+ * 使用仓库实际配置注册函数，不启动应用、不访问数据库.
  * @internal
  */
 class SandboxSerializeFunctionsTest extends TestCase
@@ -95,9 +96,7 @@ class SandboxSerializeFunctionsTest extends TestCase
         try {
             $client->execute('serialize([1])', []);
         } catch (Throwable $throwable) {
-            $messages = self::collectMessages($throwable);
-            $this->assertStringContainsString('non-whitelisted function', $messages);
-            $this->assertStringContainsString('serialize', $messages);
+            $this->assertRejectedFunction(self::collectMessages($throwable), 'serialize');
             return;
         }
         $this->fail('表达式不应允许调用 serialize');
@@ -113,6 +112,44 @@ class SandboxSerializeFunctionsTest extends TestCase
     }
 
     /**
+     * 代码节点把宿主类方法作为回调交给白名单高阶函数时，须在执行前拒绝，且不触达该方法.
+     * @dataProvider hostCallbackScripts
+     */
+    public function testCodeNodeShouldRejectHostCallbacksBeforeExecution(string $code): void
+    {
+        SandboxCallbackProbe::$calls = 0;
+        try {
+            (new PHPExecutor())->execute('test-org', $code, ['value' => 1]);
+        } catch (FlowExprEngineException) {
+            $this->assertSame(0, SandboxCallbackProbe::$calls);
+            return;
+        }
+        $this->fail('代码节点不应允许宿主类回调或动态调用');
+    }
+
+    /**
+     * 按漏洞报告的调用形式构造样例，回调目标为只计数的合成探针.
+     */
+    public static function hostCallbackScripts(): array
+    {
+        $callback = "['\\" . SandboxCallbackProbe::class . "', 'mark']";
+        return [
+            'array_map 数组回调' => ['return array_map(' . $callback . ', [1]);'],
+            'array_walk 数组回调' => ['$a = [\'v\' => \'k\']; return array_walk($a, ' . $callback . ');'],
+            '变量中转数组回调' => ['$cb = ' . $callback . '; return array_map($cb, [1]);'],
+            '变量函数名' => ['$f = \'array_map\'; return $f(' . $callback . ', [1]);'],
+            '一等可调用作回调' => ['return array_map(array_map(...), [' . $callback . '], [[1]]);'],
+        ];
+    }
+
+    public function testCodeNodeShouldKeepLiteralCallbacks(): void
+    {
+        $executor = new PHPExecutor();
+        $this->assertSame(['A'], $executor->execute('test-org', 'return array_map(\'strtoupper\', [\'a\']);')->getResult());
+        $this->assertSame([2, 4], $executor->execute('test-org', 'return array_map(fn ($x) => $x * 2, [1, 2]);')->getResult());
+    }
+
+    /**
      * 断言代码节点执行被沙箱拒绝，并且错误链中包含被拒绝的函数名.
      */
     private function assertSandboxRejects(string $code, string $functionName): void
@@ -125,12 +162,22 @@ class SandboxSerializeFunctionsTest extends TestCase
             while (ob_get_level() > $bufferLevel) {
                 ob_end_clean();
             }
-            $messages = self::collectMessages($throwable);
-            $this->assertStringContainsString('non-whitelisted function', $messages);
-            $this->assertStringContainsString($functionName, $messages);
+            $this->assertRejectedFunction(self::collectMessages($throwable), $functionName);
             return;
         }
         $this->fail("沙箱不应允许调用 {$functionName}");
+    }
+
+    /**
+     * 断言调用因函数未开放被拒绝：可能在进入沙箱前被表达式引擎的代码校验拒绝，也可能被沙箱白名单拒绝.
+     */
+    private function assertRejectedFunction(string $messages, string $functionName): void
+    {
+        if (str_contains($messages, 'non-whitelisted function')) {
+            $this->assertStringContainsString($functionName, $messages);
+            return;
+        }
+        $this->assertMatchesRegularExpression('/function is not registered|callbacks must name a registered function/', $messages);
     }
 
     /**
@@ -213,5 +260,22 @@ class SandboxSerializeFunctionsTest extends TestCase
                 }
             },
         ]));
+    }
+}
+
+/**
+ * 只在本进程计数的合成回调目标，用于证明宿主类方法未被调用.
+ */
+class SandboxCallbackProbe
+{
+    public static int $calls = 0;
+
+    /**
+     * 记录是否发生未经授权的调用.
+     */
+    public static function mark(mixed $value): mixed
+    {
+        ++self::$calls;
+        return $value;
     }
 }

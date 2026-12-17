@@ -11,14 +11,22 @@ use App\ErrorCode\FlowErrorCode;
 use App\Infrastructure\Core\Contract\Flow\CodeExecutor\ExecuteResult;
 use App\Infrastructure\Core\Contract\Flow\CodeExecutor\PHPExecutorInterface;
 use App\Infrastructure\Core\Exception\ExceptionBuilder;
+use Dtyq\FlowExprEngine\Kernel\RuleEngine\PHPSandbox\ExpressionCodeValidator;
 use Dtyq\RuleEngineCore\Standards\Exception\InvalidRuleSessionException;
 use Dtyq\RuleEngineCore\Standards\RuleServiceProviderManager;
 use Dtyq\RuleEngineCore\Standards\StatelessRuleSessionInterface;
 
 class PHPExecutor implements PHPExecutorInterface
 {
+    public function __construct(
+        private readonly ExpressionCodeValidator $codeValidator = new ExpressionCodeValidator(),
+    ) {
+    }
+
     public function execute(string $organizationCode, string $code, array $sourceData = []): ExecuteResult
     {
+        // 沙箱只按名称校验函数，交给原生高阶函数的回调和动态调用须在进入规则引擎前拦截，否则可调用宿主类的任意静态方法。
+        $this->codeValidator->validateScript($code);
         try {
             $input = [$code];
 
