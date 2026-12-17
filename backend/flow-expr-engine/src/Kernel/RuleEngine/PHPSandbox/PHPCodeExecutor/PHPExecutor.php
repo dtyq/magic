@@ -8,14 +8,19 @@ declare(strict_types=1);
 namespace Dtyq\FlowExprEngine\Kernel\RuleEngine\PHPSandbox\PHPCodeExecutor;
 
 use Dtyq\FlowExprEngine\Exception\FlowExprEngineException;
+use Dtyq\FlowExprEngine\Kernel\RuleEngine\PHPSandbox\ExpressionCodeValidator;
 use Dtyq\RuleEngineCore\Standards\Exception\InvalidRuleSessionException;
 use Dtyq\RuleEngineCore\Standards\RuleServiceProviderManager;
 use Dtyq\RuleEngineCore\Standards\StatelessRuleSessionInterface;
 
 class PHPExecutor
 {
+    private static ?ExpressionCodeValidator $codeValidator = null;
+
     public static function execute(string $code, array $sourceData = []): PHPExecuteResult
     {
+        // 回调与动态调用须在进入规则引擎前拦截，沙箱本身无法约束交给原生高阶函数的回调。
+        self::getCodeValidator()->validateScript($code);
         try {
             $input = [$code];
 
@@ -54,5 +59,11 @@ class PHPExecutor
                 $ruleSession->release();
             }
         }
+    }
+
+    /** 延迟创建并复用代码校验器，校验器无状态。 */
+    private static function getCodeValidator(): ExpressionCodeValidator
+    {
+        return self::$codeValidator ??= new ExpressionCodeValidator();
     }
 }

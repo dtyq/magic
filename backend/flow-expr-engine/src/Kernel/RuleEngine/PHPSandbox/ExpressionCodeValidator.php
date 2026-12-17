@@ -7,14 +7,19 @@ declare(strict_types=1);
 
 namespace Dtyq\FlowExprEngine\Kernel\RuleEngine\PHPSandbox;
 
+use Closure;
 use Dtyq\FlowExprEngine\Exception\FlowExprEngineException;
 use Dtyq\FlowExprEngine\Kernel\RuleEngine\PHPSandbox\ExecutableCode\ExecutableCode;
+use PhpParser\Error;
 use PhpParser\Node;
 use PhpParser\Parser;
 use PhpParser\ParserFactory;
 use ReflectionFunction;
 
-/** 将 Flow 表达式限制为数据计算，禁止通过 PHP 语法和回调触达宿主类。 */
+/**
+ * 在进入规则引擎前检查 Flow 用户代码，禁止通过回调和动态调用触达宿主类。
+ * 表达式按单一表达式的语法允许列表检查；代码节点的完整代码只检查调用形式，其余语法仍由沙箱负责。
+ */
 class ExpressionCodeValidator
 {
     private const TAIL_CALLBACKS = [
@@ -46,17 +51,35 @@ class ExpressionCodeValidator
         }
         try {
             $statements = $this->parser->parse('<?php return (' . $code . ');');
-        } catch (\PhpParser\Error $error) {
+        } catch (Error $error) {
             throw new FlowExprEngineException('Invalid expression syntax.', 0, $error);
         }
         if (count($statements ?? []) !== 1 || ! $statements[0] instanceof Node\Stmt\Return_) {
             throw new FlowExprEngineException('Only a single expression is allowed.');
         }
-        $methods = [];
-        foreach (ExecutableCode::getMethods() as $method) {
-            $methods[strtolower($method->getCode())] = $method;
+        $this->validateNode($statements[0]->expr, $this->getRegisteredMethods());
+    }
+
+    /**
+     * 检查代码节点的完整 PHP 代码；所有执行代码节点的入口均须在进入规则引擎前调用。
+     * 沙箱只按名称校验函数，无法约束交给原生高阶函数的回调，因此这里拒绝无法在执行前证明安全的调用形式。
+     */
+    public function validateScript(string $code): void
+    {
+        if (trim($code) === '') {
+            return;
         }
-        $this->validateNode($statements[0]->expr, $methods);
+        // 与沙箱的解析方式保持一致，确保检查的语法树就是沙箱将执行的代码。
+        $source = str_starts_with($code, '<?') ? $code : '<?php ' . $code;
+        try {
+            $statements = $this->parser->parse($source);
+        } catch (Error $error) {
+            throw new FlowExprEngineException('Invalid code syntax.', 0, $error);
+        }
+        $methods = $this->getRegisteredMethods();
+        foreach ($statements ?? [] as $statement) {
+            $this->validateScriptNode($statement, $methods);
+        }
     }
 
     /** 数据只允许标量、空值和数组，避免字段运算触发对象魔术方法。 */
@@ -121,8 +144,58 @@ class ExpressionCodeValidator
         }
     }
 
-    /** 函数及回调必须来自已注册能力，回调只接受明确的函数名或空值。 */
-    private function validateFunction(Node\Expr\FuncCall $call, array $methods): void
+    /**
+     * 遍历代码节点的完整语法树，只约束调用形式；语句、变量、类与函数白名单仍由沙箱校验。
+     * 已注册函数的回调与表达式共用同一套检查，未注册函数交由沙箱拒绝。
+     */
+    private function validateScriptNode(Node $node, array $methods): void
+    {
+        // 一等可调用语法会得到原生函数或方法的闭包，可再作为回调绕过检查。
+        if ($node instanceof Node\Expr\CallLike && $node->isFirstClassCallable()) {
+            throw new FlowExprEngineException('First-class callables are not allowed in code.');
+        }
+        // 展开和命名参数使回调位置无法在执行前确定。
+        if ($node instanceof Node\Arg && ($node->byRef || $node->unpack || $node->name !== null)) {
+            throw new FlowExprEngineException('Code arguments must be positional without references or unpacking.');
+        }
+        if ($node instanceof Node\Expr\FuncCall) {
+            // 沙箱对变量函数名只校验名称是否在白名单，字符串形式的高阶函数可借此携带任意回调。
+            if (! $node->name instanceof Node\Name) {
+                throw new FlowExprEngineException('Dynamic function calls are not allowed in code.');
+            }
+            if (isset($methods[strtolower($node->name->toString())])) {
+                $this->validateFunction($node, $methods, true);
+            }
+        }
+        foreach ($node->getSubNodeNames() as $name) {
+            $child = $node->{$name};
+            if ($child instanceof Node) {
+                $this->validateScriptNode($child, $methods);
+            } elseif (is_array($child)) {
+                foreach ($child as $item) {
+                    if ($item instanceof Node) {
+                        $this->validateScriptNode($item, $methods);
+                    }
+                }
+            }
+        }
+    }
+
+    /** 以小写函数名索引启动时注册的函数，检查期间只读。 */
+    private function getRegisteredMethods(): array
+    {
+        $methods = [];
+        foreach (ExecutableCode::getMethods() as $method) {
+            $methods[strtolower($method->getCode())] = $method;
+        }
+        return $methods;
+    }
+
+    /**
+     * 函数及回调必须来自已注册能力，回调只接受明确的函数名或空值。
+     * 代码节点额外允许闭包与箭头函数字面量，其函数体仍由沙箱逐节点校验。
+     */
+    private function validateFunction(Node\Expr\FuncCall $call, array $methods, bool $script = false): void
     {
         if (! $call->name instanceof Node\Name) {
             throw new FlowExprEngineException('Dynamic expression calls are not allowed.');
@@ -133,7 +206,7 @@ class ExpressionCodeValidator
         }
         $function = $methods[$name]->getFunction();
         $reflection = function_exists($name) ? new ReflectionFunction($name)
-            : ($function !== null ? new ReflectionFunction(\Closure::fromCallable($function)) : null);
+            : ($function !== null ? new ReflectionFunction(Closure::fromCallable($function)) : null);
         $callbacks = [];
         foreach ($reflection?->getParameters() ?? [] as $position => $parameter) {
             if (str_contains((string) $parameter->getType(), 'callable')) {
@@ -158,13 +231,13 @@ class ExpressionCodeValidator
                 }
                 foreach ($argument->value->items as $item) {
                     if ($item !== null) {
-                        $this->validateCallback($item->value, $methods);
+                        $this->validateCallback($item->value, $methods, $script);
                     }
                 }
             }
             foreach ($callbacks as $index => $parameter) {
                 if (($argument->name === null && $position === $index) || ($argument->name !== null && $argument->name->toString() === $parameter)) {
-                    $this->validateCallback($argument->value, $methods);
+                    $this->validateCallback($argument->value, $methods, $script);
                 }
             }
         }
@@ -188,10 +261,16 @@ class ExpressionCodeValidator
         }
     }
 
-    /** 阻止数组、对象和动态回调，字符串回调仍须属于表达式函数白名单。 */
-    private function validateCallback(Node $value, array $methods): void
+    /**
+     * 阻止数组、对象和动态回调，字符串回调仍须属于表达式函数白名单。
+     * 代码节点的闭包与箭头函数字面量在沙箱内定义，可作为回调。
+     */
+    private function validateCallback(Node $value, array $methods, bool $script = false): void
     {
         if ($value instanceof Node\Expr\ConstFetch && strtolower($value->name->toString()) === 'null') {
+            return;
+        }
+        if ($script && ($value instanceof Node\Expr\Closure || $value instanceof Node\Expr\ArrowFunction)) {
             return;
         }
         if (! $value instanceof Node\Scalar\String_ || ! isset($methods[strtolower($value->value)])) {
@@ -203,7 +282,7 @@ class ExpressionCodeValidator
         }
         $function = $methods[$name]->getFunction();
         $reflection = function_exists($name) ? new ReflectionFunction($name)
-            : ($function !== null ? new ReflectionFunction(\Closure::fromCallable($function)) : null);
+            : ($function !== null ? new ReflectionFunction(Closure::fromCallable($function)) : null);
         foreach ($reflection?->getParameters() ?? [] as $parameter) {
             if (str_contains((string) $parameter->getType(), 'callable')) {
                 throw new FlowExprEngineException('Nested callback dispatch is not allowed.');
